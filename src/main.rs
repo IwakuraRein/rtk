@@ -1194,19 +1194,17 @@ fn run_fallback(parse_error: clap::Error) -> Result<i32> {
         // TOML match: capture stdout for filtering
         let result = if filter.filter_stderr {
             // Merge stderr into stdout so the filter can strip banners emitted by tools like liquibase
-            core::utils::resolved_command(&args[0])
-                .args(&args[1..])
-                .stdin(std::process::Stdio::inherit())
+            let mut cmd = core::utils::passthrough_command(&args[0], &args[1..]);
+            cmd.stdin(std::process::Stdio::inherit())
                 .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped()) // captured for merging
-                .output()
+                .stderr(std::process::Stdio::piped()); // captured for merging
+            cmd.output()
         } else {
-            core::utils::resolved_command(&args[0])
-                .args(&args[1..])
-                .stdin(std::process::Stdio::inherit())
+            let mut cmd = core::utils::passthrough_command(&args[0], &args[1..]);
+            cmd.stdin(std::process::Stdio::inherit())
                 .stdout(std::process::Stdio::piped()) // capture
-                .stderr(std::process::Stdio::inherit()) // stderr always direct
-                .output()
+                .stderr(std::process::Stdio::inherit()); // stderr always direct
+            cmd.output()
         };
 
         match result {
@@ -1254,8 +1252,8 @@ fn run_fallback(parse_error: clap::Error) -> Result<i32> {
         }
     } else {
         // No TOML match: original passthrough behaviour (Stdio::inherit, streaming)
-        let status = core::utils::resolved_command(&args[0])
-            .args(&args[1..])
+        let mut cmd = core::utils::passthrough_command(&args[0], &args[1..]);
+        let status = cmd
             .stdin(std::process::Stdio::inherit())
             .stdout(std::process::Stdio::inherit())
             .stderr(std::process::Stdio::inherit())
@@ -2358,8 +2356,7 @@ fn run_cli() -> Result<i32> {
             }
 
             let mut child = ChildGuard(Some(
-                core::utils::resolved_command(cmd_name.as_ref())
-                    .args(&cmd_args)
+                core::utils::passthrough_command(cmd_name.as_ref(), &cmd_args)
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
                     .spawn()

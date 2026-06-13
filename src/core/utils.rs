@@ -355,6 +355,109 @@ pub fn resolved_command(name: &str) -> Command {
     }
 }
 
+/// Create a passthrough command for user-supplied fallback/proxy execution.
+///
+/// Executables are still resolved via PATH/PATHEXT first. On Windows, if no
+/// executable exists, PowerShell-native aliases/functions/cmdlets are invoked
+/// through PowerShell instead of being treated as missing binaries.
+pub fn passthrough_command(name: &str, args: &[String]) -> Command {
+    match resolve_binary(name) {
+        Ok(path) => {
+            let mut cmd = Command::new(path);
+            cmd.args(args);
+            cmd
+        }
+        Err(e) => {
+            #[cfg(target_os = "windows")]
+            {
+                if is_powershell_native_command(name) {
+                    return powershell_native_command(name, args);
+                }
+            }
+
+            if cfg!(any(target_os = "windows", debug_assertions)) {
+                eprintln!(
+                    "rtk: Failed to resolve '{}' via PATH, falling back to direct exec: {}",
+                    name, e
+                );
+            }
+
+            let mut cmd = Command::new(name);
+            cmd.args(args);
+            cmd
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn powershell_host_command() -> Command {
+    if let Ok(path) = resolve_binary("powershell") {
+        return Command::new(path);
+    }
+
+    if let Some(path) = windows_powershell_path() {
+        return Command::new(path);
+    }
+
+    if let Ok(path) = resolve_binary("pwsh") {
+        return Command::new(path);
+    }
+
+    Command::new("powershell")
+}
+
+#[cfg(target_os = "windows")]
+fn windows_powershell_path() -> Option<PathBuf> {
+    let root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let path = root
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    path.exists().then_some(path)
+}
+
+#[cfg(target_os = "windows")]
+fn powershell_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+#[cfg(target_os = "windows")]
+pub fn is_powershell_native_command(name: &str) -> bool {
+    if name.trim().is_empty() {
+        return false;
+    }
+
+    let script = format!(
+        "if (Get-Command -Name {} -CommandType Alias,Function,Cmdlet -ErrorAction SilentlyContinue) {{ exit 0 }} else {{ exit 1 }}",
+        powershell_single_quote(name)
+    );
+
+    powershell_host_command()
+        .arg("-NoProfile")
+        .arg("-Command")
+        .arg(script)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "windows")]
+pub fn powershell_native_command(name: &str, args: &[String]) -> Command {
+    let mut cmd = powershell_host_command();
+    cmd.arg("-NoProfile")
+        .arg("-Command")
+        .arg("& { param([string]$CommandName) & $CommandName @args }")
+        .arg(name)
+        .args(args);
+    cmd
+}
+
 /// Check if a tool exists on PATH (PATHEXT-aware on Windows).
 ///
 /// Replaces manual `Command::new("which").arg(tool)` checks that fail on Windows.
@@ -806,6 +909,36 @@ mod tests {
             assert!(
                 result.is_ok(),
                 "which_in should find .cmd wrapper on Windows"
+            );
+        }
+
+        #[test]
+        fn test_powershell_native_command_detects_get_childitem() {
+            assert!(
+                is_powershell_native_command("Get-ChildItem"),
+                "Get-ChildItem should be detected as a PowerShell cmdlet"
+            );
+            assert!(
+                !is_powershell_native_command("nonexistent_binary_xyz_99999"),
+                "unknown commands must not be treated as PowerShell-native"
+            );
+        }
+
+        #[test]
+        fn test_powershell_native_command_executes_with_args() {
+            let output = powershell_native_command("Get-ChildItem", &["-Name".to_string()])
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .output()
+                .expect("Get-ChildItem should run through PowerShell");
+
+            assert!(
+                output.status.success(),
+                "Get-ChildItem -Name should succeed through PowerShell"
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                stdout.lines().any(|line| line == "Cargo.toml"),
+                "PowerShell command should receive args, got: {stdout}"
             );
         }
     }
